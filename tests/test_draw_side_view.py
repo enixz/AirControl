@@ -75,6 +75,8 @@ def make_draw_mode(extra_config=None):
     overlay = mock.MagicMock()
     overlay.REFERENCE_HAND_SIZE = 100.0
     overlay.isVisible.return_value = True
+    overlay.width.return_value = 1920
+    overlay.height.return_value = 1080
     mouse = mock.MagicMock()
     mouse.to_screen.return_value = (500, 500)
     cfg = {"draw_record_trace": False}
@@ -99,6 +101,20 @@ def step(dm, landmarks, label="OTHER"):
 
 class TwoFingerFeatureTest(unittest.TestCase):
     """特征层：双指判定必须宽松（贴紧也算）。"""
+
+    def test_draw_maps_to_canvas_logical_size_instead_of_virtual_desktop(self):
+        dm, overlay = make_draw_mode()
+        # A 1920x1080 display at 150% DPI has a 1280x720 logical canvas.
+        overlay.width.return_value = 1280
+        overlay.height.return_value = 720
+        dm._region_mapper.map = mock.MagicMock(return_value=(0.5, 0.5))
+        step(dm, make_hand())
+        overlay.update_cursor.assert_called_with(639, 359)
+        dm.mouse.to_screen.assert_not_called()
+        dm._region_mapper.map.return_value = (1.0, 1.0)
+        step(dm, make_hand())
+        overlay.update_cursor.assert_called_with(1279, 719)
+
 
     def test_two_fingers_together_counts_as_hover_but_not_scissor(self):
         r = GestureRecognizer()
@@ -285,6 +301,59 @@ class DrawStateMachineTest(unittest.TestCase):
         overlay.force_lift_pen.reset_mock()
         self.step(make_open_palm(), dm=dm)
         overlay.force_lift_pen.assert_called()
+
+
+class ClearFreshnessTest(unittest.TestCase):
+    def setUp(self):
+        self.dm, self.overlay = make_draw_mode()
+        self.palm = make_open_palm()
+        self.clock = mock.patch.object(draw_mode_mod.time, "time", return_value=1000.0)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        sound = mock.patch.object(draw_mode_mod.winsound, "PlaySound")
+        sound.start()
+        self.addCleanup(sound.stop)
+
+    def palm_step(self, predicted=False, secondary=False):
+        hands = [self.palm]
+        gestures = [{"label": "OPEN_PALM", "predicted": predicted}]
+        if secondary:
+            hands.append(self.palm)
+            gestures.append({"label": "OPEN_PALM", "predicted": False})
+        return self.dm.handle(hands, gestures, 640, 480)
+
+    def test_fifteen_fresh_palms_still_clear(self):
+        for _ in range(14):
+            self.palm_step()
+        self.overlay.clear_canvas.assert_not_called()
+        self.assertEqual(self.palm_step().gesture, "CLEAR_CANVAS")
+        self.overlay.clear_canvas.assert_called_once()
+
+    def test_prediction_cannot_finish_or_preserve_clear_count(self):
+        for _ in range(14):
+            self.palm_step()
+        for _ in range(5):
+            self.palm_step(predicted=True)
+        self.overlay.clear_canvas.assert_not_called()
+        self.assertEqual(self.dm.open_palm_frames, 0)
+        for _ in range(14):
+            self.palm_step()
+        self.overlay.clear_canvas.assert_not_called()
+        self.palm_step()
+        self.overlay.clear_canvas.assert_called_once()
+
+    def test_fresh_secondary_cannot_authorize_predicted_primary_clear(self):
+        for _ in range(20):
+            self.palm_step(predicted=True, secondary=True)
+        self.overlay.clear_canvas.assert_not_called()
+        self.assertEqual(self.dm.open_palm_frames, 0)
+
+    def test_prediction_after_writing_resets_existing_clear_evidence(self):
+        self.dm.open_palm_frames = 14
+        self.dm._was_writing = True
+        self.palm_step(predicted=True)
+        self.assertEqual(self.dm.open_palm_frames, 0)
+        self.overlay.clear_canvas.assert_not_called()
 
 
 if __name__ == "__main__":

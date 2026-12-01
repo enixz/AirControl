@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v1.5.0 - 2026-12-02
+
+- Switch offline Mandarin/English captions and voice commands to X-ASR 480 ms
+  int8. The Windows bundle includes the model and its Apache 2.0 license.
+  Live captions reuse the same stream through finalization. Source checkouts
+  can install the pinned weights with `python scripts/fetch_xasr.py`.
+
 
 AirControl 2.0 cloud intelligence layer (M1–M6): an optional OpenAI-compatible
 LLM layer on top of the fully-local v1.4 core, plus repo hygiene. All cloud
@@ -45,6 +51,18 @@ environment-variable API key; core gesture/voice features remain 100% local.
 - **requirements.lock**: httpx chain (6 packages) pinned from the
   2026-10-01 verified venv snapshot — new installs no longer crash on the
   cloud import chain.
+- **External voice assistant client removed (2026-10-05)**: the
+  Doubao/Tongyi desktop-client integration (`voice_assistant.py`, ~640 lines
+  of process hunting / window focus / hotkey injection) is deleted; the
+  MOMA smart-command channel **is** the voice assistant now. Wake it with
+  the `小助手` voice keyword or the ✌️ SCISSOR gesture; THUMB_DOWN now
+  cancels the smart-command session (`cancel_llm_command`) instead of
+  hanging up an external call. `voice_assistant` config key and the
+  assistant-picker UI removed; stale `keywords_raw.txt`/`keywords_active.txt`
+  dropped (only `keywords.txt` is read at runtime). Action name
+  `hang_up_voice_assistant` kept as a hidden alias of cancel for old
+  configs, `launch_voice_assistant` now routes to the MOMA session.
+- Board captions use an installed handwriting font, KaiTi, or the system default.
 
 ## v1.4.0 - 2026-08-10
 

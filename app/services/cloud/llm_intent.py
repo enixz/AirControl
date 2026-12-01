@@ -1,7 +1,7 @@
 """LLM 意图解析（M3 慢通道）— 自然语言文本 → 结构化 action
 
 背景：MoMA 免费包内不含云端 ASR（见 docs/m0_api_verification.md），慢通道的
-「语音 → 文本」由本地 SenseVoice 完成；本模块只负责「文本 → action」的语义
+「语音 → 文本」由本地 ASR 完成；本模块只负责「文本 → action」的语义
 解析，调用 zhenze LLM 的快通道（默认 deepseek-v4.1-flash）。
 
 约束：
@@ -74,7 +74,7 @@ def build_system_prompt(mode=None):
         "无法确定时 action 置 null、confidence 置 0。",
     ]
     if mode:
-        lines.append("当前模式：{}，已只列出该模式下可用的动作。".format(mode))
+        lines.append(f"当前模式：{mode}，已只列出该模式下可用的动作。")
     return "\n".join(lines)
 
 
@@ -96,10 +96,8 @@ class IntentResult:
 
     def __repr__(self):
         return (
-            "IntentResult(action={!r}, args={!r}, confidence={:.2f}, "
-            "reason={!r}, candidate={!r})".format(
-                self.action, self.args, self.confidence, self.reason, self.candidate
-            )
+            f"IntentResult(action={self.action!r}, args={self.args!r}, confidence={self.confidence:.2f}, "
+            f"reason={self.reason!r}, candidate={self.candidate!r})"
         )
 
 
@@ -134,7 +132,7 @@ def parse_intent(text, llm_client, mode=None, threshold=DEFAULT_CONFIDENCE_THRES
     """把一句自然语言解析为 :class:`IntentResult`。
 
     Args:
-        text: 本地 SenseVoice 转写文本。
+        text: 本地 ASR 转写文本。
         llm_client: ``LLMClient`` 实例；未配置时直接拒绝，不发起网络请求。
         mode: 当前交互模式（presentation / mouse / draw），用于提示模型。
         threshold: confidence 阈值，低于该值则拒绝。
@@ -155,7 +153,7 @@ def parse_intent(text, llm_client, mode=None, threshold=DEFAULT_CONFIDENCE_THRES
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("意图解析 LLM 调用失败: %s", exc)
-        return IntentResult(reason="llm_error:{}".format(type(exc).__name__))
+        return IntentResult(reason=f"llm_error:{type(exc).__name__}")
 
     parsed = _extract_json(content)
     if parsed is None:

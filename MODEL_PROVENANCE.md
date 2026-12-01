@@ -63,3 +63,13 @@ Same Ultralytics AGPL situation as the hand detector. This file is
 intentionally excluded from version control (`.gitignore`) and is **not**
 packaged into any build. It is downloaded/exported locally on demand for
 offline A/B experiments.
+
+
+## X-ASR Mandarin/English streaming dictation
+
+The Windows bundle includes the 480 ms int8 export of X-ASR-zh-en. The
+[model authors](https://huggingface.co/GilgameshWind/X-ASR-zh-en#-license)
+release the weights under Apache License 2.0. The four inference files are
+redistributed unchanged from the [sherpa-onnx asr-models release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models).
+Their SHA-256 hashes are pinned in scripts/fetch_xasr.py. The distribution
+includes the Apache 2.0 license in LICENSE.

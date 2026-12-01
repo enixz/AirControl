@@ -10,23 +10,19 @@ import numpy as np
 from config_manager import ConfigManager
 from mode_manager import ModeManager
 from modes import MODE_NAME_ZH, DrawMode, MouseMode, PresentationMode
-from runtime_paths import writable_data_dir
 from PyQt6.QtCore import QObject, pyqtSignal
+from runtime_paths import writable_data_dir
 from services.camera import CameraService, list_available_cameras
 from services.classroom_ai import ClassroomAI, save_markdown
 from services.cloud.cloud_health import CloudHealthMonitor
 from services.cloud.llm_client import LLMClient
-from services.cloud.llm_intent import parse_intent
+from services.cloud.llm_intent import allowed_actions, parse_intent
 from services.engine_auto_switcher import (
     ENGINE_HAGRID_YOLO,
     STATE_CAPTURE,
     STATE_FAR_TRACK,
     EngineAutoSwitcher,
 )
-
-# 远距 CAPTURE 态可选捕获引擎（在 ENGINE_HAGRID_YOLO 基础上扩展）
-ENGINE_PERSON_POSE = "person_pose_hand"
-_CAPTURE_ENGINES = (ENGINE_HAGRID_YOLO, ENGINE_PERSON_POSE)
 from services.geometric_classifier import WeightedVoteClassifier
 from services.gesture_recognizer import GestureRecognizer
 from services.hand_tracker_factory import create_hand_tracker
@@ -34,10 +30,13 @@ from services.inference_worker import InferenceWorker
 from services.mouse_controller import MouseController
 from services.ppt_controller import PptController
 from services.temporal_voter import TemporalGestureVoter
-from services.voice_assistant import VoiceAssistantService
 from services.voice_command import VoiceCommandService
 from services.voice_dictation import VoiceDictationService
 from services.voice_feedback import VoiceFeedbackService
+
+# 远距 CAPTURE 态可选捕获引擎（在 ENGINE_HAGRID_YOLO 基础上扩展）
+ENGINE_PERSON_POSE = "person_pose_hand"
+_CAPTURE_ENGINES = (ENGINE_HAGRID_YOLO, ENGINE_PERSON_POSE)
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +90,7 @@ class AirControlOrchestrator(QObject):
     _dictation_text_signal = pyqtSignal(str, object)     # text, anchor_pos
     _dictation_partial_signal = pyqtSignal(str)          # partial transcription
     _classroom_text_signal = pyqtSignal(str)             # 课堂智能生成内容（写屏）
-    _llm_command_text_signal = pyqtSignal(str)           # LLM 慢通道转写文本
+    _llm_command_text_signal = pyqtSignal(object)        # 转写文本 + 唤醒时的会话上下文
     _llm_intent_result_signal = pyqtSignal(object, str)  # 意图解析结果 (action|None, reason)
     _tracker_ready_signal = pyqtSignal(object, object, int, str)
 
@@ -119,7 +118,7 @@ class AirControlOrchestrator(QObject):
             )
 
         # Connect internal threads signals to safe handler methods in UI thread
-        self._voice_action_signal.connect(self.execute_action)
+        self._voice_action_signal.connect(self._execute_voice_action)
         self._dictation_status_signal.connect(self._on_dictation_status)
         self._dictation_text_signal.connect(self._on_dictation_text)
         self._dictation_partial_signal.connect(self._on_dictation_partial)
@@ -129,6 +128,14 @@ class AirControlOrchestrator(QObject):
         self._tracker_ready_signal.connect(self._on_tracker_ready)
         self._tracker_request_id = 0
         self._closing = False
+        # 已构建完成但就绪信号尚未投递的 tracker：close() 时兜底关闭，
+        # 防止信号滞留 Qt 队列随事件循环结束而泄漏原生句柄
+        self._pending_ready_lock = threading.Lock()
+        self._pending_ready_trackers = set()
+        self._mode_epoch = 0
+        self._last_action_mode = None
+        self._llm_request_id = 0
+        self._llm_command_pending = False
         self._closing_event = threading.Event()
         self._background_threads = set()
         self._background_threads_lock = threading.Lock()
@@ -163,6 +170,17 @@ class AirControlOrchestrator(QObject):
         self._warmed_yolo_signature = None
         self._yolo_prewarm_inflight = False
         self._tracker_prewarm_lock = threading.Lock()
+        # 影子 ZOOM 确认晋升（shadow_zoom_handoff_enabled）：CAPTURE 态旁路运行
+        # mediapipe+long_range 影子，影子与捕获器对同一只手连续确认后直接晋升
+        # FAR_TRACK（影子免重建成为主 tracker）。替代"连续 30 帧稳定单手"的
+        # 等待判据；依据 2026-10-11 影子实验（见 zoom_shadow_confirm.py docstring）。
+        self._shadow_zoom_confirm = None
+        self._shadow_zoom_tracker = None
+        # 影子观测帧计数（单调递增，供确认状态机记录确认帧）
+        self._shadow_zoom_frame_seq = 0
+        # 同帧捕获器输出缓存（_on_frame_ready 写，_on_shadow_hand_ready 读；
+        # 两个 queued 信号由 worker 同帧发出，主线程按序消费）
+        self._last_capture_result = None
         _configured_engine = self.config.get("detection_engine", "mediapipe")
         self._last_config_engine = (
             _configured_engine if isinstance(_configured_engine, str) else "mediapipe"
@@ -176,8 +194,6 @@ class AirControlOrchestrator(QObject):
 
     def set_hwnd(self, hwnd):
         self.aircontrol_hwnd = hwnd
-        if hasattr(self, 'voice_assistant'):
-            self.voice_assistant.aircontrol_hwnd = hwnd
 
     def _start_background_thread(self, target, name, args=()):
         """Start and track a bounded-lifecycle helper owned by the orchestrator."""
@@ -326,16 +342,10 @@ class AirControlOrchestrator(QObject):
         )
         self.ppt = PptController(target_app=self.config.get("target_app"), config=self.config)
 
-        self.voice_assistant = VoiceAssistantService(
-            assistant=self.config.get("voice_assistant")
-        )
-        if self.aircontrol_hwnd:
-            self.voice_assistant.aircontrol_hwnd = self.aircontrol_hwnd
-
-        # Voice dictation service (SenseVoice-Small offline ASR)
+        # Voice dictation service (offline ASR)
         self.voice_dictation = VoiceDictationService(self.config)
         if not self.voice_dictation.is_available():
-            logger.info("SenseVoice 模型未就绪，听写功能不可用")
+            logger.info("ASR 模型未就绪，听写功能不可用")
 
         # Voice command service (KWS offline keyword spotting)
         self.voice_command = VoiceCommandService(
@@ -398,6 +408,7 @@ class AirControlOrchestrator(QObject):
             self._on_performance_updated
         )
         self.inference_worker.tracker_swapped.connect(self._on_tracker_swapped)
+        self.inference_worker.shadow_hand_ready.connect(self._on_shadow_hand_ready)
         self.inference_worker.start()
         self._schedule_yolo_prewarm()
 
@@ -409,7 +420,7 @@ class AirControlOrchestrator(QObject):
             or self.config.get("detection_engine", "mediapipe"),
             self.config.get("model_type"),
             self.config.get("dominant_hand", "Right"),
-            self.config.get("hand_detection_confidence", 0.6),
+            self.config.get("hand_detection_confidence", 0.5),
             self.config.get("hand_presence_confidence", 0.5),
             self.config.get("hand_tracking_confidence", 0.5),
             self.config.get("hand_smoothing_min_cutoff", 0.5),
@@ -552,7 +563,7 @@ class AirControlOrchestrator(QObject):
 
         self._start_background_thread(build, "YoloTrackerPrewarm")
 
-    def _maybe_auto_switch_engine(self, hands_landmarks, hand_bbox_ratio=0.0):
+    def _maybe_auto_switch_engine(self, hands_landmarks, hand_bbox_ratio=0.0, hands_gestures=None, frame_area=1):
         """远距三态自动切换：逐帧喂检出结果给 FSM，按目标态执行迁移。
 
         仅主流程生效；AIRCONTROL_ENGINE 环境变量强制引擎时（自检/回放类场景）
@@ -567,7 +578,14 @@ class AirControlOrchestrator(QObject):
         # FSM 发起的 tracker 重建仍在途：等其落地，避免重复发起
         if self._engine_switch_pending:
             return
-        target = switcher.update(len(hands_landmarks or []), hand_bbox_ratio)
+        if hands_gestures is None:
+            target = switcher.update(len(hands_landmarks or []), hand_bbox_ratio)
+        else:
+            from services.engine_auto_switcher import primary_hand_evidence
+            count, ratio, valid = primary_hand_evidence(
+                hands_landmarks or [], hands_gestures, frame_area,
+            )
+            target = switcher.update(count, ratio, primary_valid=valid)
         if target is None:
             return
         logger.info("引擎自动切换: 目标态 %s（%s）", target, switcher.last_reason)
@@ -583,19 +601,202 @@ class AirControlOrchestrator(QObject):
             return "远距捕获中：person_pose_hand 框人拿手腕找手"
         return "远距捕获中：hagrid_yolo 全帧找手"
 
+    # ------------------------------------------------------------------
+    # 影子 ZOOM 确认晋升（shadow_zoom_handoff_enabled）
+    # ------------------------------------------------------------------
+
+    def _shadow_zoom_enabled(self):
+        return (
+            bool(self.config.get("shadow_zoom_handoff_enabled", False))
+            and self._engine_switcher.enabled
+            and not os.environ.get("AIRCONTROL_ENGINE")
+            and self._engine_switcher.state == STATE_CAPTURE
+            and not self._engine_switch_pending
+        )
+
+    def _shadow_zoom_signature(self):
+        """影子 tracker 与 FAR_TRACK 的 mediapipe+long_range 重建签名一致。"""
+        signature = list(self._tracker_signature())
+        signature[0] = "mediapipe"
+        return tuple(signature)
+
+    def _maybe_start_shadow_zoom(self):
+        """CAPTURE 态下（重建落地后）启动影子 ZOOM 旁路。幂等。"""
+        if self._closing or not self._shadow_zoom_enabled():
+            return
+        if self._shadow_zoom_tracker is not None:
+            return
+        from services.zoom_shadow_confirm import ZoomShadowConfirm
+        if self._shadow_zoom_confirm is None:
+            self._shadow_zoom_confirm = ZoomShadowConfirm(
+                reseed_miss_frames=int(
+                    self.config.get("shadow_zoom_reseed_miss_frames", 2)),
+                near_bbox_ratio=self.config.get(
+                    "engine_auto_switch_near_bbox_ratio", 0.04),
+                confirm_window_frames=int(
+                    self.config.get("shadow_zoom_confirm_window_frames", 5)),
+            )
+
+        def build():
+            if self._closing or not self._shadow_zoom_enabled():
+                return
+            shadow = None
+            try:
+                signature = self._shadow_zoom_signature()
+                merged = dict(getattr(self.config, "config", {}) or {})
+                merged["long_range_enabled"] = True
+                shadow = self._create_tracker(
+                    signature, config_overrides={"long_range_enabled": True},
+                )
+            except Exception:
+                logger.exception("影子 ZOOM tracker 构建失败（本轮放弃）")
+                if shadow is not None:
+                    self._close_tracker_safely(shadow, "影子构建失败回滚")
+                return
+            worker = getattr(self, "inference_worker", None)
+            if (self._closing or not self._shadow_zoom_enabled()
+                    or worker is None):
+                self._close_tracker_safely(shadow, "影子未投递即失效")
+                return
+            self._shadow_zoom_tracker = shadow
+            # 影子身份标记：worker 知道它在旁路跑；回放器据此把影子输出与
+            # 主 tracker 的行记录分开（rows 只记主输出）。晋升时清除。
+            shadow._shadow_zoom = True
+            worker.set_shadow_tracker(shadow)
+            logger.info("影子 ZOOM tracker 已启动（CAPTURE 旁路确认）")
+
+        self._start_background_thread(build, "ZoomShadowBuild")
+
+    def _teardown_shadow_zoom(self, promote=False):
+        """卸载影子旁路；promote=True 时保留 tracker 实例供晋升交接。
+
+        立即从 worker 摘除引用（新帧不再跑影子），旧引用由本方法或晋升
+        路径负责关闭。重置确认状态机，避免跨捕获段残留证据。
+        """
+        worker = getattr(self, "inference_worker", None)
+        shadow = self._shadow_zoom_tracker
+        self._shadow_zoom_tracker = None
+        self._shadow_zoom_frame_seq = 0
+        if self._shadow_zoom_confirm is not None:
+            self._shadow_zoom_confirm.reset()
+        if worker is not None:
+            worker.set_shadow_tracker(None)
+        if shadow is not None and not promote:
+            self._close_tracker_safely(shadow, "关闭影子 ZOOM tracker 失败")
+
+    def _promote_shadow_zoom(self):
+        """影子确认完成：直接晋升 FAR_TRACK，影子成为主 tracker（免重建）。
+
+        与既有 CAPTURE→FAR_TRACK 重建路径的区别：影子已在 CAPTURE 期间逐帧
+        跟踪并确认同一只手，其视口/平滑器状态即接续状态，无需 migrate/播种。
+        """
+        shadow = self._shadow_zoom_tracker
+        if shadow is None or self._closing:
+            self._teardown_shadow_zoom()
+            return
+        switcher = self._engine_switcher
+        switcher._mark_switch(
+            STATE_FAR_TRACK, switcher._clock(),
+            "影子 ZOOM 与捕获器连续确认同一只手，直接晋升（免重建交接）",
+        )
+        self._engine_override = "mediapipe"
+        self._fsm_far_track_active = True
+        # 摘除 worker 影子引用（晋升后它是主 tracker，不能再旁路自跑）
+        worker = getattr(self, "inference_worker", None)
+        self._shadow_zoom_tracker = None
+        # 清影子身份标记：从现在起它的输出就是主输出
+        shadow._shadow_zoom = False
+        if worker is not None:
+            worker.set_shadow_tracker(None)
+        self._pending_far_track_seed = False
+        # 与重建路径同型：抬升 request_id 使任何在途重建在落地检查时自弃，
+        # 清 engine_switch_pending 让 FSM 立即恢复计帧。
+        self._tracker_request_id += 1
+        context = {
+            "signature": self._shadow_zoom_signature(),
+            "request_id": self._tracker_request_id,
+            "shadow_promotion": True,
+        }
+        self._engine_switch_pending = False
+        accepted = worker.update_tracker(shadow, context=context,
+                                         seed_crop_zoom=False,
+                                         skip_migration=True)
+        if accepted is False:
+            self._close_tracker_safely(shadow, "晋升投递失败，关闭影子")
+            self._teardown_shadow_zoom()
+            return
+        self._tracker_config_signature = context["signature"]
+        self.status_text = self._FSM_STATE_STATUS[STATE_FAR_TRACK]
+        self.status_color = (0, 255, 255)
+        self.status_timer = time.time()
+        self.status_updated.emit(self.status_text, self.status_color)
+        # 验收观测：确认达成耗时（影子启动→晋升，CAPTURE 驻留的证据链）
+        confirm_seq = self._shadow_zoom_frame_seq
+        logger.info(
+            "影子 ZOOM 已确认并晋升 FAR_TRACK（无重建交接，影子已跑 %d 帧）",
+            confirm_seq,
+        )
+        # 既有路径：MP 交接后预热下一轮 CAPTURE 的 YOLO 实例
+        self._schedule_yolo_prewarm(delay_sec=0.5)
+        if self._shadow_zoom_confirm is not None:
+            self._shadow_zoom_confirm.reset()
+
+    def _on_shadow_hand_ready(self, frame, shadow_hands, shadow_gestures, worker=None):
+        """消费影子 ZOOM 同帧结果：喂确认状态机，按需重播种/晋升。"""
+        if self._closing or worker is not getattr(self, "inference_worker", None):
+            return
+        if self._shadow_zoom_tracker is None or self._shadow_zoom_confirm is None:
+            return
+        confirm = self._shadow_zoom_confirm
+        shadow = self._shadow_zoom_tracker
+        # 主结果与影子结果是同帧发出的两个 queued 信号；主线程按队列顺序
+        # 先处理主结果再处理影子结果，因此此处读取的主 tracker 输出即为
+        # 同帧捕获器输出。记录最近一帧主结果（_on_frame_ready 时缓存）。
+        capture = getattr(self, "_last_capture_result", None)
+        if capture is None:
+            return
+        capture_hands, capture_gestures, capture_bbox_ratio = capture
+        shadow_zoom_on = bool(getattr(shadow, "_crop_zoom_mode", False))
+        shadow_miss = int(getattr(shadow, "_zoom_miss_streak", 0))
+        self._shadow_zoom_frame_seq += 1
+        should_promote, should_reseed, reseed_hint = confirm.observe(
+            capture_hands, capture_gestures, capture_bbox_ratio,
+            shadow_hands, shadow_gestures, shadow_zoom_on,
+            shadow_miss, self._shadow_zoom_frame_seq,
+        )
+        if should_reseed and reseed_hint is not None:
+            center, size = reseed_hint
+            # 一步落位重播种：与 seed_crop_zoom_from_hint 同型，但用当帧捕获
+            # hint（bbox 中心+尺寸）而非旧 hint（影子失检时旧 hint 正是失效
+            # 的那个）。置空 _current_crop_* 后下一帧 _compute_crop_viewport
+            # 直接用新 hint 初始化视口，不走 EMA。
+            shadow._crop_zoom_mode = True
+            shadow._last_hint_center = center
+            shadow._last_hint_size = max(float(size), 1.0)
+            shadow._current_crop_center = None
+            shadow._current_crop_size = None
+        if should_promote:
+            self._promote_shadow_zoom()
+
     def _apply_fsm_state(self, target):
         """执行 FSM 目标态：CAPTURE/FAR_TRACK 走引擎重建，NEAR 撤覆盖回配置档。"""
         if target == STATE_CAPTURE:
             self._engine_override = self._capture_engine()
             self._fsm_far_track_active = False
+            # 影子确认只在 CAPTURE 态旁路运行；重建落地（_on_tracker_swapped）
+            # 后启动，避免与旧 tracker 的收尾竞争。
             self._request_fsm_rebuild(seed=False)
         elif target == STATE_FAR_TRACK:
+            # FAR_TRACK 由影子晋升或重建任一路径进入：影子若还在旁路，
+            # 说明走的是重建路径（影子确认未达成/未启用），先卸载。
+            self._teardown_shadow_zoom()
             self._engine_override = "mediapipe"
             self._fsm_far_track_active = True
-            # CAPTURE→FAR_TRACK 总是 yolo→mediapipe 的引擎变化，必走重建；
-            # 落地时把 YOLO 最后的手部 hint 播种给新 MP tracker 的 crop-zoom。
+            # CAPTURE 或已检出小手的 NEAR 都可进入；重建落地时把当前
+            # 主手 hint 播种给新 MP tracker 的 crop-zoom。
             self._request_fsm_rebuild(seed=True)
         else:  # STATE_NEAR：撤掉 FSM 覆盖，回到用户配置档
+            self._teardown_shadow_zoom()
             self._engine_override = None
             was_far = self._fsm_far_track_active
             self._fsm_far_track_active = False
@@ -706,9 +907,9 @@ class AirControlOrchestrator(QObject):
         # Voice dictation
         try:
             if self.voice_dictation.is_available():
-                lines.append("[OK]   语音听写 SenseVoice 模型就绪")
+                lines.append("[OK]   语音听写 ASR 模型就绪")
             else:
-                lines.append("[--]   语音听写不可用（缺 models/sense-voice/ 模型文件）")
+                lines.append("[--]   语音听写不可用（请检查听写模型目录）")
         except Exception as e:
             lines.append(f"[BAD]  语音听写检查失败: {e}")
 
@@ -723,9 +924,11 @@ class AirControlOrchestrator(QObject):
         except Exception as e:
             lines.append(f"[BAD]  语音指令检查失败: {e}")
 
-        # Voice assistant
-        assistant = self.config.get("voice_assistant") or "未配置"
-        lines.append(f"[OK]   语音助手: {assistant}")
+        # Voice assistant（外部客户端已移除，语音助手 = MOMA 智能指令慢通道）
+        if getattr(self, "llm_client", None) is not None and self.llm_client.is_configured():
+            lines.append("[OK]   语音助手: MOMA 智能指令（说「小助手」唤醒）")
+        else:
+            lines.append("[BAD]  MOMA 云端未配置，智能指令不可用")
 
         lines.append("=" * 60)
         lines.append("")
@@ -919,7 +1122,17 @@ class AirControlOrchestrator(QObject):
         new_worker.fps_updated.connect(self._on_fps_updated)
         new_worker.performance_updated.connect(self._on_performance_updated)
         new_worker.tracker_swapped.connect(self._on_tracker_swapped)
+        new_worker.shadow_hand_ready.connect(self._on_shadow_hand_ready)
         new_worker.start()
+        # 旧 worker 的影子引用随其实例一起退役：FSM 仍在 CAPTURE 时把现存
+        # 影子转挂到新 worker（影子 tracker 本身不重建，视口状态保留）；
+        # 非 CAPTURE 态本就不该有影子，摘引用即可。
+        old_worker = self.inference_worker
+        shadow = self._shadow_zoom_tracker
+        if shadow is not None:
+            new_worker.set_shadow_tracker(shadow)
+            if old_worker is not None:
+                old_worker.set_shadow_tracker(None)
         self.inference_worker = new_worker
 
     def apply_config(self):
@@ -946,7 +1159,6 @@ class AirControlOrchestrator(QObject):
         self.overlay.set_pen_auto_scale(
             self.config.get("pen_width_auto_scale") is not False
         )
-        self.voice_assistant.set_assistant(self.config.get("voice_assistant"))
         if hasattr(self, "inference_worker"):
             self.inference_worker.set_debug_overlay(
                 bool(self.config.get("debug_overlay"))
@@ -978,6 +1190,14 @@ class AirControlOrchestrator(QObject):
             self._schedule_yolo_prewarm()
         else:
             self._discard_warmed_yolo_tracker()
+            # 自动切换关闭：影子旁路一并卸载（含 shadow_zoom_handoff 被关闭）
+            self._teardown_shadow_zoom()
+        # 配置热切换（开关/参数）也走一遍启停：开启且处于 CAPTURE 则启动，
+        # 关闭则卸载。重置确认参数需要重建状态机（简单起见整段重置）。
+        if not bool(self.config.get("shadow_zoom_handoff_enabled", False)):
+            self._teardown_shadow_zoom()
+        else:
+            self._shadow_zoom_confirm = None  # 参数可能已变，下次启动重建
         # 用户关闭了自动切换但当前跑在 FSM 覆盖的引擎上：回到 config 配置的引擎。
         if not self._engine_switcher.enabled and self._engine_override is not None:
             logger.info("引擎自动切换已关闭，回到配置引擎 %s", config_engine)
@@ -1032,6 +1252,10 @@ class AirControlOrchestrator(QObject):
                 if callable(close):
                     close()
                 return
+            if tracker is not None:
+                # 登记"已建好未投递"：若信号滞留 Qt 队列，close() 兜底关闭
+                with self._pending_ready_lock:
+                    self._pending_ready_trackers.add(tracker)
             self._tracker_ready_signal.emit(
                 tracker, signature, request_id, error
             )
@@ -1039,6 +1263,9 @@ class AirControlOrchestrator(QObject):
         self._start_background_thread(build, "TrackerBuildWorker")
 
     def _on_tracker_ready(self, tracker, signature, request_id, error):
+        if tracker is not None:
+            with self._pending_ready_lock:
+                self._pending_ready_trackers.discard(tracker)
         if self._closing or request_id != self._tracker_request_id:
             close = getattr(tracker, "close", None)
             if callable(close):
@@ -1107,6 +1334,9 @@ class AirControlOrchestrator(QObject):
             and self._engine_switcher.enabled
         ):
             self._schedule_yolo_prewarm(delay_sec=0.5)
+        # CAPTURE 重建落地：新 YOLO 主 tracker 开始出帧，此时启动影子旁路
+        # （配置开启且 FSM 仍处于 CAPTURE）。非 CAPTURE 态下幂等不启动。
+        self._maybe_start_shadow_zoom()
         logger.info("tracker 已由推理线程原子切换完成")
 
     # ------------------------------------------------------------------
@@ -1137,6 +1367,12 @@ class AirControlOrchestrator(QObject):
 
     def set_mode(self, mode_name, sound=True):
         self.mode_manager.switch_to(mode_name)
+        current_mode = self.mode_manager.current_mode_name
+        if current_mode != self._last_action_mode:
+            self._mode_epoch += 1
+            self._last_action_mode = current_mode
+            if self._llm_command_pending:
+                self._cancel_llm_command()
         if hasattr(self, 'voice_command') and self.voice_command.is_running:
             self.voice_command.on_mode_changed(mode_name)
         if sound:
@@ -1147,7 +1383,7 @@ class AirControlOrchestrator(QObject):
             # 本地 TTS 播报（M5）：模式切换语音确认
             feedback = getattr(self, "voice_feedback", None)
             if feedback is not None:
-                feedback.say("已切换到{}模式".format(self._mode_name_zh()))
+                feedback.say(f"已切换到{self._mode_name_zh()}模式")
 
         self.status_text = f"已切换到{self._mode_name_zh()}"
         self.status_color = (0, 255, 255)
@@ -1163,8 +1399,25 @@ class AirControlOrchestrator(QObject):
     # Inference Callbacks & Processing
     # ------------------------------------------------------------------
 
-    def _on_frame_ready(self, frame, hands_landmarks, hands_gestures, worker=None):
+    def _on_frame_ready(self, frame, hands_landmarks, hands_gestures, worker=None,
+                        captured_at=None):
         try:
+            # 端到端帧龄：采集完成（worker 线程 perf_counter）→ 主线程消费。
+            # 与 worker 分段计时同源（同一单调时钟），满足实机验收口径
+            # （docs/shadow_zoom_acceptance.md：帧龄 P95≤150ms）。
+            if captured_at is not None and worker is not None:
+                worker.record_frame_age((time.perf_counter() - captured_at) * 1000.0)
+            # 影子确认状态机的同帧捕获器输入：主结果先于影子结果被主线程
+            # 消费（worker 同帧顺序发出两个 queued 信号），此处缓存供
+            # _on_shadow_hand_ready 读取。
+            frame_h, frame_w = frame.shape[:2]
+            bbox_ratio = 0.0
+            if hands_gestures:
+                bbox_ratio = float(
+                    hands_gestures[0].get("bbox_area", 0.0)
+                ) / max(frame_w * frame_h, 1)
+            self._last_capture_result = (
+                hands_landmarks, hands_gestures, bbox_ratio)
             self._process_frame_results(frame, hands_landmarks, hands_gestures)
         except Exception as e:
             logger.error("_on_frame_ready error: %s", e, exc_info=True)
@@ -1201,7 +1454,8 @@ class AirControlOrchestrator(QObject):
     def _on_performance_updated(self, metrics):
         logging.getLogger("gesture").info(
             "[PERF] capture p50/p95=%.1f/%.1fms | queue=%.1f/%.1fms | "
-            "inference=%.1f/%.1fms | total=%.1f/%.1fms",
+            "inference=%.1f/%.1fms | total=%.1f/%.1fms | "
+            "shadow=%.1f/%.1fms | 帧龄=%.1f/%.1fms | 丢弃=%d",
             metrics.get("capture_p50_ms", 0.0),
             metrics.get("capture_p95_ms", 0.0),
             metrics.get("queue_p50_ms", 0.0),
@@ -1210,6 +1464,11 @@ class AirControlOrchestrator(QObject):
             metrics.get("inference_p95_ms", 0.0),
             metrics.get("total_p50_ms", 0.0),
             metrics.get("total_p95_ms", 0.0),
+            metrics.get("shadow_p50_ms", 0.0),
+            metrics.get("shadow_p95_ms", 0.0),
+            metrics.get("frame_age_p50_ms", 0.0),
+            metrics.get("frame_age_p95_ms", 0.0),
+            metrics.get("dropped_results", 0),
         )
 
     def _stabilize_gestures(self, hands_landmarks, hands_gestures):
@@ -1304,15 +1563,10 @@ class AirControlOrchestrator(QObject):
     def _process_frame_results(self, frame, hands_landmarks, hands_gestures):
         frame_h, frame_w = frame.shape[:2]
 
-        # 远距三态自动切换：逐帧喂检出结果（回放/benchmark 不经过这里，不受影响）。
-        # hand_bbox_ratio 供 FAR_TRACK 判"手变大/走近"；幽灵手预测补帧 bbox_area=0，
-        # 不会虚增该比值；≤5 帧的幽灵手在 60/90 帧阈值下影响可忽略。
-        hand_bbox_ratio = 0.0
-        if hands_gestures:
-            hand_bbox_ratio = max(
-                float(g.get("bbox_area", 0.0)) for g in hands_gestures
-            ) / float(max(frame_w * frame_h, 1))
-        self._maybe_auto_switch_engine(hands_landmarks, hand_bbox_ratio)
+        self._maybe_auto_switch_engine(
+            hands_landmarks, hands_gestures=hands_gestures,
+            frame_area=frame_w * frame_h,
+        )
 
         # 全局模式切换手势必须在时序稳定化之前判断。TemporalGestureVoter 的
         # FSM 会把 ILoveYou 延迟/过滤为 None/OTHER，导致 ModeManager 看不到
@@ -1527,7 +1781,7 @@ class AirControlOrchestrator(QObject):
             with self._classroom_busy_lock:
                 self._classroom_busy = False
         if not result.ok:
-            self.voice_status_updated.emit("⚠️ 生成失败：{}".format(result.reason))
+            self.voice_status_updated.emit(f"⚠️ 生成失败：{result.reason}")
             return
         notes_dir = os.path.join(writable_data_dir(), "notes")
         export_path = os.path.join(
@@ -1538,7 +1792,7 @@ class AirControlOrchestrator(QObject):
             ),
         )
         if save_markdown(result.text, export_path):
-            self.voice_status_updated.emit("📄 已导出：{}".format(export_path))
+            self.voice_status_updated.emit(f"📄 已导出：{export_path}")
         # 投屏展示：经信号回 UI 线程写画布，不追加进课堂转录 buffer
         self._classroom_text_signal.emit(result.text)
 
@@ -1561,7 +1815,9 @@ class AirControlOrchestrator(QObject):
     # ------------------------------------------------------------------
 
     def _start_llm_command(self):
-        """唤醒词触发：录一句话 → 本地 SenseVoice 转写 → LLM 意图解析。"""
+        """唤醒词触发：录一句话 → 本地 ASR 转写 → LLM 意图解析。"""
+        if self._closing:
+            return
         classroom = getattr(self, "classroom_ai", None)
         if classroom is None or not classroom.is_available():
             self.voice_status_updated.emit("☁️ 云端未配置，智能指令不可用")
@@ -1579,8 +1835,20 @@ class AirControlOrchestrator(QObject):
             return
         if not hasattr(self, "voice_command") or not self.voice_command.is_running:
             return
+        if self._llm_command_pending:
+            self.voice_status_updated.emit("⏳ 请说完当前指令")
+            return
+        self._llm_request_id += 1
+        self._llm_command_pending = True
+        context = {
+            "request_id": self._llm_request_id,
+            "mode": self.mode_manager.current_mode_name,
+            "mode_epoch": self._mode_epoch,
+        }
 
         def on_status(phase, payload):
+            if not self._is_current_llm_request(context):
+                return
             if phase == "started":
                 self.voice_status_updated.emit("🎙️ 请说指令…")
             elif phase == "failed":
@@ -1588,48 +1856,100 @@ class AirControlOrchestrator(QObject):
 
         def on_text(text):
             # ASR worker 线程 → 信号 marshal 回 UI 线程
-            self._llm_command_text_signal.emit(text or "")
+            self._llm_command_text_signal.emit({**context, "text": text or ""})
 
         ok = self.voice_command.start_llm_command(on_text=on_text, on_status=on_status)
         if not ok:
+            self._llm_command_pending = False
             self.voice_status_updated.emit("⏳ 请说完当前指令")
+
+    def _cancel_llm_command(self):
+        """UI 线程使录音、转写、云端解析及已排队结果一并失效。"""
+        self._llm_request_id += 1
+        self._llm_command_pending = False
+        if hasattr(self, "voice_command"):
+            self.voice_command.cancel_llm_command()
+
+    def _is_current_llm_request(self, context):
+        return (
+            not self._closing
+            and context.get("request_id", self._llm_request_id) == self._llm_request_id
+            and context.get("mode") == self.mode_manager.current_mode_name
+            and context.get("mode_epoch") == self._mode_epoch
+        )
 
     def _on_llm_command_text(self, text):
         """UI 线程：转写文本 → 后台 LLM 意图解析（快通道 flash 模型）。"""
+        if self._closing:
+            return
+        if isinstance(text, dict):
+            context = {key: text[key] for key in ("request_id", "mode", "mode_epoch")}
+            if not self._is_current_llm_request(context):
+                return
+            text = text.get("text")
+        else:
+            context = {
+                "request_id": self._llm_request_id,
+                "mode": self.mode_manager.current_mode_name,
+                "mode_epoch": self._mode_epoch,
+            }
         text = (text or "").strip()
         feedback = getattr(self, "voice_feedback", None)
         if not text:
+            self._llm_command_pending = False
             self.voice_status_updated.emit("⚠️ 没听清，请再说一次")
             if feedback is not None:
                 feedback.say("没听清，请再说一次")
             return
-        self.voice_status_updated.emit("🧠 正在理解：{}".format(text[:24]))
+        self.voice_status_updated.emit(f"🧠 正在理解：{text[:24]}")
         self._start_background_thread(
-            self._resolve_llm_intent, "LlmIntentWorker", args=(text,)
+            self._resolve_llm_intent, "LlmIntentWorker", args=(text, context)
         )
 
-    def _resolve_llm_intent(self, text):
+    def _resolve_llm_intent(self, text, request_context=None):
         """后台线程：LLM 意图解析，结果经信号回 UI 线程。"""
         mode = None
         mode_manager = getattr(self, "mode_manager", None)
         if mode_manager is not None:
             mode = getattr(mode_manager, "current_mode_name", None)
+        context = request_context if request_context is not None else {
+            "mode": mode,
+            "mode_epoch": self._mode_epoch,
+            "request_id": self._llm_request_id,
+        }
         try:
-            result = parse_intent(text, self.llm_client, mode=mode)
+            result = parse_intent(text, self.llm_client, mode=context["mode"])
         except Exception:
             logger.exception("LLM 意图解析异常")
-            self._llm_intent_result_signal.emit(None, "error")
+            self._llm_intent_result_signal.emit({**context, "action": None}, "error")
             return
         if result.accepted:
-            self._llm_intent_result_signal.emit(result.action, "ok")
+            self._llm_intent_result_signal.emit(
+                {**context, "action": result.action}, "ok"
+            )
         else:
-            self._llm_intent_result_signal.emit(None, result.reason)
+            self._llm_intent_result_signal.emit({**context, "action": None}, result.reason)
 
     def _on_llm_intent_result(self, action, reason):
         """UI 线程：执行 action 或礼貌拒绝（TTS 播报）。"""
+        if self._closing:
+            return
+        current_mode = getattr(getattr(self, "mode_manager", None), "current_mode_name", None)
+        if isinstance(action, dict):
+            if action.get("request_id", self._llm_request_id) != self._llm_request_id:
+                return
+            if (action.get("mode") != current_mode
+                    or action.get("mode_epoch") != self._mode_epoch):
+                self.voice_status_updated.emit("模式已变化，已取消旧指令")
+                return
+            action = action.get("action")
+        self._llm_command_pending = False
+        if action and action not in allowed_actions(current_mode):
+            self.voice_status_updated.emit("当前模式不支持该指令")
+            return
         feedback = getattr(self, "voice_feedback", None)
         if action:
-            self.voice_status_updated.emit("✅ 已执行：{}".format(action))
+            self.voice_status_updated.emit(f"✅ 已执行：{action}")
             self.execute_action(action)
         else:
             self.voice_status_updated.emit("🤔 没听懂，请换种说法")
@@ -1669,6 +1989,16 @@ class AirControlOrchestrator(QObject):
         "switch_to_presentation": "presentation",
     }
 
+    def _execute_voice_action(self, action_name):
+        """Revalidate queued voice actions when they reach the UI thread."""
+        if self._closing:
+            return
+        mode = self.mode_manager.current_mode_name
+        if action_name not in allowed_actions(mode):
+            logger.info("当前模式 %s 丢弃过期语音动作: %s", mode, action_name)
+            return
+        self.execute_action(action_name)
+
     def execute_action(self, action_name):
         # —— 简单委托类动作：字典分发，避免长 if-elif 链 ——
         # 用 lambda 延迟属性访问，避免动作不需要的控制器被强制引用。
@@ -1684,13 +2014,15 @@ class AirControlOrchestrator(QObject):
             handler()
             return
 
-        voice_actions = {
-            "launch_voice_assistant": lambda: self.voice_assistant.activate(),
-            "hang_up_voice_assistant": lambda: self.voice_assistant.hang_up(),
+        assistant_actions = {
+            # MOMA 智能指令慢通道（原外部豆包客户端已移除，手势统一转向 MOMA）
+            "launch_voice_assistant": self._start_llm_command,
+            "hang_up_voice_assistant": self._cancel_llm_command,
+            "cancel_llm_command": self._cancel_llm_command,
         }
-        handler = voice_actions.get(action_name)
+        handler = assistant_actions.get(action_name)
         if handler is not None:
-            self._start_background_thread(handler, "VoiceAssistantAction")
+            handler()
             return
 
         window_actions = {
@@ -1752,6 +2084,8 @@ class AirControlOrchestrator(QObject):
         self._closing_event.set()
         self._tracker_request_id += 1
         shutdown_incomplete = False
+        # 影子 ZOOM 旁路：先摘引用再关 worker（停止后无人再持有影子引用）。
+        self._teardown_shadow_zoom()
         if self.mode_manager.current_mode:
             try:
                 mode_stopped = self.mode_manager.current_mode.on_exit() is not False
@@ -1786,7 +2120,7 @@ class AirControlOrchestrator(QObject):
                 logger.exception("停止语音指令服务失败")
             shutdown_incomplete = shutdown_incomplete or not voice_stopped
 
-        # 停止语音听写服务（释放 SenseVoice ONNX session）
+        # 停止语音听写服务（释放 ASR ONNX session）
         if voice_stopped and hasattr(self, 'voice_dictation'):
             stop_dictation = getattr(self.voice_dictation, "stop", None)
             if callable(stop_dictation):
@@ -1803,15 +2137,6 @@ class AirControlOrchestrator(QObject):
         elif not voice_stopped and hasattr(self, 'voice_dictation'):
             # ASR worker may still own the recognizer. Never release it here.
             shutdown_incomplete = True
-
-        # 停止语音助手服务（释放可能持有的窗口句柄引用）
-        if hasattr(self, 'voice_assistant'):
-            stop_assistant = getattr(self.voice_assistant, "stop", None)
-            if callable(stop_assistant):
-                try:
-                    stop_assistant()
-                except Exception:
-                    logger.exception("停止语音助手服务失败")
 
         # 云端健康监控（M6）：停止心跳
         if getattr(self, "cloud_health", None) is not None:
@@ -1837,6 +2162,19 @@ class AirControlOrchestrator(QObject):
 
         background_stopped = self._wait_for_background_threads(remaining())
         shutdown_incomplete = shutdown_incomplete or not background_stopped
+
+        # 后台线程已 join：就绪信号滞留在 Qt 队列里的 tracker 不会再被投递，
+        # 这里兜底关闭，避免原生句柄泄漏到进程退出
+        with self._pending_ready_lock:
+            pending_trackers = list(self._pending_ready_trackers)
+            self._pending_ready_trackers.clear()
+        for pending in pending_trackers:
+            close_pending = getattr(pending, "close", None)
+            if callable(close_pending):
+                try:
+                    close_pending()
+                except Exception:
+                    logger.exception("关闭未投递 tracker 失败")
 
         if inference_stopped:
             if hasattr(self, "inference_worker"):

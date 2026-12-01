@@ -3,6 +3,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -23,6 +24,37 @@ class FakeTracker:
 
 
 class TestInferenceWorker(unittest.TestCase):
+    def test_capture_exception_reports_error_and_recovers_next_frame(self):
+        frame = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
+
+        class RecoveringCamera:
+            cap = object()
+            calls = 0
+            releases = 0
+
+            def read_frame(self):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("camera read failed")
+                worker._capture_stop.set()
+                return True, frame
+
+            def release(self):
+                self.releases += 1
+
+        camera = RecoveringCamera()
+        worker = InferenceWorker(camera=camera, tracker=FakeTracker())
+        errors = []
+        worker.error_occurred.connect(errors.append)
+        with patch.object(worker._capture_stop, "wait", return_value=False):
+            worker._capture_loop()
+
+        self.assertEqual(errors, ["camera read failed"])
+        self.assertEqual(camera.releases, 1)
+        self.assertEqual(camera.calls, 2)
+        self.assertEqual(worker._latest_sequence, 1)
+        np.testing.assert_array_equal(worker._latest_frame[1], frame[:, ::-1])
+
     def test_stop_timeout_is_bounded_and_does_not_release_live_capture(self):
         entered = threading.Event()
         release = threading.Event()
@@ -250,6 +282,107 @@ class TestInferenceWorker(unittest.TestCase):
         self.assertFalse(worker._claim_result_slot())
         worker.mark_result_consumed()
         self.assertTrue(worker._claim_result_slot())
+
+    def test_shadow_installed_mid_frame_does_not_crash_worker(self):
+        """影子 TOCTOU：帧首无影子（clean_frame=None）后、find_hands 前装上
+        影子（set_shadow_tracker 在推理锁外）。worker 必须用帧首快照——本帧
+        跳过影子，而不是拿 None 帧喂影子崩溃。"""
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        shadow_calls = []
+
+        class Shadow(FakeTracker):
+            def find_hands(self, f, draw=True):
+                shadow_calls.append(f)
+                return f, [], []
+
+        worker = InferenceWorker(camera=None, tracker=FakeTracker())
+        received = []
+        worker.shadow_hand_ready.connect(
+            lambda source_frame, hands, gestures, source: received.append(hands)
+        )
+        # 模拟竞态：在帧首快照之后、推理中安装影子
+        original_find = worker.tracker.find_hands
+
+        def find_then_install(frame_arg, draw=True):
+            worker.set_shadow_tracker(Shadow())  # 恰落在两步之间
+            return original_find(frame_arg, draw=draw)
+
+        worker.tracker.find_hands = find_then_install
+        with patch.object(worker, "_update_fps"):
+            worker._process_frame(frame, 0.0, time.perf_counter())
+        # 快照语义：本帧影子不应被喂（无 None 帧调用），下一帧正常
+        self.assertEqual(shadow_calls, [])
+        self.assertEqual(received, [])
+        # 下一帧：影子已装，正常跑
+        worker.tracker.find_hands = original_find
+        worker.tracker.find_hands = original_find
+        with patch.object(worker, "_update_fps"):
+            worker._process_frame(frame.copy(), 0.0, time.perf_counter())
+        self.assertEqual(len(shadow_calls), 1)
+        self.assertIsNotNone(shadow_calls[0])
+
+    def test_frame_ready_carries_captured_at_for_frame_age(self):
+        """frame_ready 随帧透传 captured_at（perf_counter 时钟），主线程用
+        它算端到端帧龄（验收口径，见 docs/shadow_zoom_acceptance.md）。"""
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        worker = InferenceWorker(camera=None, tracker=FakeTracker())
+        received = []
+
+        def on_frame(source_frame, hands, gestures, source, captured_at):
+            received.append((source, captured_at))
+
+        worker.frame_ready.connect(on_frame)
+        captured_at = time.perf_counter()
+        with patch.object(worker, "_update_fps"):
+            worker._process_frame(frame, 0.0, captured_at)
+        self.assertEqual(len(received), 1)
+        self.assertIs(received[0][0], worker)
+        self.assertEqual(received[0][1], captured_at)
+
+        # record_frame_age / frame_age_percentile：样本入队、无样本返回 None
+        self.assertIsNone(worker.frame_age_percentile(0.95))
+        worker.record_frame_age(120.0)
+        worker.record_frame_age(140.0)
+        self.assertEqual(worker.frame_age_percentile(0.5), 120.0)
+
+    def test_backpressure_drop_counts_and_perf_metrics_include_shadow(self):
+        """背压槽占满时 _dropped_results 计数；performance metrics 含影子
+        耗时与丢帧计数（影子未跑时样本为空 deque，分位数为 0）。"""
+        worker = InferenceWorker(camera=None, tracker=FakeTracker())
+        self.assertTrue(worker._claim_result_slot())  # 占满唯一槽位
+        worker._record_performance(1.0, 1.0, 1.0, 1.0)
+        self.assertEqual(worker._dropped_results, 0)
+        # 第二帧被丢
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        with patch.object(worker, "_update_fps"):
+            worker._process_frame(frame, 0.0, time.perf_counter())
+        self.assertEqual(worker._dropped_results, 1)
+        # 影子耗时样本：跑了影子后 shadow_ms 非空
+        self.assertFalse(worker._shadow_ms)
+
+    def test_skip_migration_keeps_pending_state(self):
+        """skip_migration 提交后，换装段不执行 migrate_state_from（影子晋升
+        保留自身接续状态），seed 也跳过。"""
+        events = []
+
+        class Migrating(FakeTracker):
+            def migrate_state_from(self, old):
+                events.append("migrate")
+
+            def seed_crop_zoom_from_hint(self):
+                events.append("seed")
+                return True
+
+        old = FakeTracker()
+        promoted = Migrating()
+        worker = InferenceWorker(camera=None, tracker=old)
+        worker.update_tracker(promoted, context={}, seed_crop_zoom=False,
+                             skip_migration=True)
+        worker._process_frame(np.zeros((2, 2, 3), dtype=np.uint8), 0.0,
+                               time.perf_counter())
+        self.assertEqual(events, [])
+        self.assertIs(worker.tracker, promoted)
+        self.assertTrue(old.closed)
 
 
 if __name__ == "__main__":

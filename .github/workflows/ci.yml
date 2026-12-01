@@ -22,6 +22,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements.lock
+
+      - name: Create isolated Python environment
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create the CI virtual environment"
+          }
+          $ciVenv = Join-Path $env:GITHUB_WORKSPACE '.venv'
+          # Keep runner tools (for example pipx) out of the project's pip check.
+          (Join-Path $ciVenv 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VIRTUAL_ENV=$ciVenv" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
@@ -30,7 +45,7 @@ jobs:
         run: python -m pip check
 
       - name: Compile Python sources
-        run: python -m compileall -q .
+        run: python -m compileall -q app scripts tests experiments build.py
 
       - name: Lint Python sources
         run: python -m ruff check .
@@ -40,12 +55,21 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest --cov=app --cov-report=term-missing --cov-report=xml
 
+      - name: Run offline experiment regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest experiments/small_hand_tracking experiments/hand_feasibility/tests -q
+
       - name: Upload coverage report
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
           path: coverage.xml
+
+      - name: Install checksum-verified X-ASR weights
+        if: matrix.python-version == '3.12'
+        run: python scripts/fetch_xasr.py
 
       - name: Verify release build excludes AGPL model
         if: matrix.python-version == '3.12'

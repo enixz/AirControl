@@ -33,7 +33,9 @@ def test_rendered_windows_version_info_is_parseable(tmp_path):
 def test_build_version_comes_from_app_version():
     build = _load_build_module()
 
-    assert build._get_app_version() == "1.4.0"
+    from version import __version__
+
+    assert build._get_app_version() == __version__
 
 
 def test_release_build_excludes_yolo_model():

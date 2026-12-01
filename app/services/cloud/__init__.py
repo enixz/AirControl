@@ -2,7 +2,7 @@
 
 ASR/TTS 接口位已删除（MoMA 免费包实测不含云端语音，见
 docs/m0_api_verification.md；历史版本可从 git 恢复）。听写/播报
-保留本地方案（SenseVoice + Windows SAPI）。
+保留本地方案（ASR + Windows SAPI）。
 """
 
 from services.cloud import providers

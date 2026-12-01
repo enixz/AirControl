@@ -11,7 +11,11 @@ cd /d "%~dp0"
 ::    selftest.bat -k mouse       透传 pytest 参数
 :: ============================================================
 
-python selftest.py %*
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" scripts\selftest.py %*
+) else (
+    python scripts\selftest.py %*
+)
 set EXITCODE=%errorlevel%
 
 if %EXITCODE% neq 0 (

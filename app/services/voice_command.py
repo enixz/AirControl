@@ -3,7 +3,7 @@
 
 架构：双引擎协同
 - 引擎 A：Sherpa-ONNX KWS（离线，常驻）— 处理全部固定指令词
-- 引擎 B：SenseVoice-Small ASR（离线，按需）— 板书模式"开始板书/结束板书"触发
+- 引擎 B：离线 ASR（离线，按需）— 板书模式"开始板书/结束板书"触发
 
 与现有手势系统共享 execute_action() 调度。
 """
@@ -19,6 +19,7 @@ import time
 import numpy as np
 from runtime_paths import resource_path
 from services.voice_actions import MODE_KEYWORDS, VOICE_KEYWORD_TO_ACTION
+from services.voice_dictation import XAsrSession
 
 try:
     import sounddevice as sd
@@ -39,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 class VoiceCommandService:
-    """语音指令服务 — KWS 常驻检测 + 按需 SenseVoice 离线 ASR"""
+    """语音指令服务 — KWS 常驻检测 + 按需 本地 ASR 离线 ASR"""
 
     SAMPLE_RATE = 16000
     CHUNK_DURATION_MS = 100  # 每次 KWS 处理 100ms 音频
@@ -77,6 +78,7 @@ class VoiceCommandService:
         self._dictation_partial_callback = None
         # session_id 区分不同的听写会话，partial ASR 在独立线程跑，
         # 完成时比对 session_id，若用户已经结束/重新开始则丢弃结果。
+        self._stream_session = None
         self._dictation_session_id = 0
         self._partial_busy = False
         self._last_partial_time = 0.0
@@ -338,7 +340,7 @@ class VoiceCommandService:
     PARTIAL_MIN_AUDIO_SEC = 0.6
     # 听写开始后多少秒内忽略"结束板书"触发；防止刚开口就被 KWS 误触发截断
     MIN_DICTATION_BEFORE_STOP = 1.5
-    # KWS 命中"结束板书"后，用 SenseVoice 复核最近多少秒音频
+    # KWS 命中"结束板书"后，用 本地 ASR 复核最近多少秒音频
     STOP_VERIFY_AUDIO_SEC = 3.0
     # —— LLM 智能指令慢通道（M3）——
     # 最长录音：说过话后到达上限强制结束
@@ -360,7 +362,7 @@ class VoiceCommandService:
         """启动一次 LLM 智能指令录音（唤醒词触发，说完一句自动停止）。
 
         音频入独立缓冲，能量 VAD 判定"说完"（静音 1.2s）后自动结束并
-        送本地 SenseVoice 转写，结果经 on_text(text) 回调（worker 线程触发）。
+        送本地 本地 ASR 转写，结果经 on_text(text) 回调（worker 线程触发）。
         会话中忽略所有 KWS 关键词；听写模式优先，互斥。
 
         Returns:
@@ -421,9 +423,10 @@ class VoiceCommandService:
         return True
 
     def cancel_llm_command(self):
-        """取消进行中的智能指令会话（不触发 ASR）。"""
+        """取消录音并使尚未返回的 ASR 结果失效。"""
         with self._llm_session_lock:
             self._llm_session = None
+            self._llm_session_id += 1
 
     def start_dictation(self, on_text=None, on_status=None, on_partial=None):
         """切换到听写模式：持续录音直到 stop_dictation() 或超时。
@@ -461,6 +464,10 @@ class VoiceCommandService:
         self._dictation_partial_callback = on_partial
         self._dictation_session_id += 1
         self._partial_busy = False
+        self._stream_session = (
+            XAsrSession(self.dictation_service)
+            if getattr(self.dictation_service, "streaming", False) is True else None
+        )
         self._last_partial_time = time.time()
         self._dictation_mode = True
 
@@ -515,7 +522,7 @@ class VoiceCommandService:
             decoder=decoder,
             joiner=int8_joiner,
             keywords_file=keywords_file,
-            keywords_threshold=self.config.get("voice_command_threshold") or 0.25,
+            keywords_threshold=self._kws_threshold(),
             num_threads=2,
             provider="cpu",
             max_active_paths=4,
@@ -523,8 +530,16 @@ class VoiceCommandService:
         self._kws_stream = self._kws.create_stream()
         logger.info("KWS 引擎初始化成功，模型: %s", self._model_dir)
 
+    def _kws_threshold(self):
+        """KWS 触发阈值：schema 允许 0.0，不能用 `or` 兜底（会吞掉合法的 0）。"""
+        value = self.config.get("voice_command_threshold")
+        return 0.25 if value is None else float(value)
+
     def _init_audio(self):
         """初始化 sounddevice 麦克风采集"""
+        # stop() 超时返回 False 后再次 start() 时旧流可能仍开着；
+        # 先释放再建，避免旧流永不关闭、麦克风被占/回调重复投递
+        self._cleanup_audio()
         self._audio_queue = queue.Queue(maxsize=20)
         self._audio_stream = sd.RawInputStream(
             samplerate=self.SAMPLE_RATE,
@@ -622,7 +637,7 @@ class VoiceCommandService:
             decoder=decoder,
             joiner=int8_joiner,
             keywords_file=keywords_file,
-            keywords_threshold=self.config.get("voice_command_threshold") or 0.25,
+            keywords_threshold=self._kws_threshold(),
             num_threads=2,
             provider="cpu",
             max_active_paths=4,
@@ -674,10 +689,13 @@ class VoiceCommandService:
                     # 不 continue — 继续往下走 KWS，检测"结束板书"
 
                 # LLM 智能指令会话（M3）：音频入独立缓冲 + VAD 自动结束，
-                # 会话期间关键词被 _handle_keyword 忽略，故不再喂 KWS
-                if self._llm_session is not None:
-                    self._llm_session["buffer"].extend(audio_data)
-                    self._update_llm_vad(audio_data)
+                # 会话期间关键词被 _handle_keyword 忽略，故不再喂 KWS。
+                # 锁内取快照：cancel/stop 可能在主线程把 _llm_session 置 None
+                with self._llm_session_lock:
+                    llm_session = self._llm_session
+                if llm_session is not None:
+                    llm_session["buffer"].extend(audio_data)
+                    self._update_llm_vad(audio_data, session=llm_session)
                     continue
 
                 # int16 → float32 归一化
@@ -737,7 +755,9 @@ class VoiceCommandService:
         if self._partial_busy:
             return
         now = time.time()
-        if now - self._last_partial_time < self.PARTIAL_INTERVAL:
+        stream = self._stream_session
+        interval = 0.2 if stream is not None else self.PARTIAL_INTERVAL
+        if now - self._last_partial_time < interval:
             return
         # 音频太短直接跳过，识别基本是空字符串，浪费 CPU
         # int16 = 2 bytes/sample
@@ -751,7 +771,9 @@ class VoiceCommandService:
             self.config.get("dictation_partial_window_sec", 12.0) or 12.0
         )
         max_bytes = int(max_window_sec * self.SAMPLE_RATE) * 2
-        snapshot = bytes(self._dictation_buffer[-max_bytes:])
+        start = stream.consumed if stream is not None else 0
+        snapshot = (bytes(self._dictation_buffer[start * 2:]) if stream is not None
+                    else bytes(self._dictation_buffer[-max_bytes:]))
         session_id = self._dictation_session_id
         callback = self._dictation_partial_callback
         if not self._start_asr_thread(
@@ -759,23 +781,27 @@ class VoiceCommandService:
             snapshot,
             session_id,
             callback,
+            stream,
+            start,
             name="PartialAsrWorker",
         ):
             self._partial_busy = False
 
-    def _run_partial_asr(self, audio_bytes, session_id, callback):
+    def _run_partial_asr(self, audio_bytes, session_id, callback, stream=None, start=0):
         """独立线程：跑一次 ASR 并把结果回调出去（若 session 仍有效）。"""
         text = ""
         try:
             samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(
                 np.float32
             ) / 32768.0
-            text = self.dictation_service.dictate(samples, self.SAMPLE_RATE)
+            text = (stream.decode(samples, self.SAMPLE_RATE, start=start) if stream is not None
+                    else self.dictation_service.dictate(samples, self.SAMPLE_RATE))
             text = self._strip_stop_keyword(text)
         except Exception:
             logger.exception("Partial ASR 失败")
         finally:
-            self._partial_busy = False
+            if session_id == self._dictation_session_id:
+                self._partial_busy = False
 
         # 用户已"结束板书"或开始新会话，本次结果作废，避免覆盖最终字幕
         if session_id != self._dictation_session_id:
@@ -788,10 +814,10 @@ class VoiceCommandService:
             logger.exception("Partial 回调异常")
 
     def _verify_and_finish_dictation(self, session_id):
-        """异步：用 SenseVoice 复核最近一段音频是否真的有"结束板书"。
+        """异步：用 本地 ASR 复核最近一段音频是否真的有"结束板书"。
 
         KWS 是低开销的关键词检测器（threshold=0.25），误识别率较高。
-        SenseVoice 是完整 ASR，准确率高得多，用它做二次确认。
+        本地 ASR 是完整 ASR，准确率高得多，用它做二次确认。
         - 命中：调用 _finish_dictation 正常结束
         - 未命中：当作 KWS 误触发，听写继续，用户可以继续说
         """
@@ -853,6 +879,8 @@ class VoiceCommandService:
 
         on_text = self._dictation_callback
         on_status = self._dictation_status_callback
+        stream = self._stream_session
+        self._stream_session = None
         audio_bytes = bytes(self._dictation_buffer)
 
         # 立刻清状态，避免重入；session_id 自增让在飞的 partial ASR 结果作废
@@ -876,10 +904,11 @@ class VoiceCommandService:
             audio_bytes,
             on_text,
             on_status,
+            stream,
             name="FinalAsrWorker",
         )
 
-    def _run_final_asr(self, audio_bytes, on_text, on_status):
+    def _run_final_asr(self, audio_bytes, on_text, on_status, stream=None):
         """后台线程：跑最终 ASR + 状态/文本回调。"""
         if on_status:
             try:
@@ -892,7 +921,8 @@ class VoiceCommandService:
             samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(
                 np.float32
             ) / 32768.0
-            text = self.dictation_service.dictate(samples, self.SAMPLE_RATE)
+            text = (stream.decode(samples, self.SAMPLE_RATE, final=True) if stream is not None
+                    else self.dictation_service.dictate(samples, self.SAMPLE_RATE))
             text = self._strip_stop_keyword(text)
             logger.info("听写结果: %r", text)
         except Exception as e:
@@ -934,7 +964,7 @@ class VoiceCommandService:
             logger.info("Silero VAD 已加载，智能指令端点检测启用神经网络判定")
         return self._silero_vad
 
-    def _update_llm_vad(self, audio_data):
+    def _update_llm_vad(self, audio_data, session=None):
         """语音活动检测：检测到语音后静音超过阈值即自动结束会话。
 
         由检测循环线程调用；结束判定：
@@ -945,8 +975,12 @@ class VoiceCommandService:
 
         VAD 两级：Silero（神经网络，模型存在时）优先；否则退回能量 RMS。
         两级对"正在说话"的判定统一为布尔 speech_now，端点状态机共用。
+
+        session 由检测循环在锁内快照后显式传入，避免与 cancel/stop 竞态；
+        缺省（测试直调）时读当前会话。
         """
-        session = self._llm_session
+        if session is None:
+            session = self._llm_session
         if session is None:
             return
         now = time.time()
@@ -970,28 +1004,30 @@ class VoiceCommandService:
         elapsed = now - session["start"]
         if not session["has_speech"] and elapsed >= self.LLM_CMD_WAIT_SPEECH_SEC:
             logger.info("智能指令会话无语音超时，取消")
-            self._finish_llm_command(cancelled=True)
+            self._finish_llm_command(cancelled=True, expected=session)
         elif (
             session["has_speech"]
             and session["silence_start"] is not None
             and now - session["silence_start"] >= self.LLM_CMD_SILENCE_STOP_SEC
         ):
             logger.info("智能指令静音 %.1fs，自动结束", self.LLM_CMD_SILENCE_STOP_SEC)
-            self._finish_llm_command(cancelled=False)
+            self._finish_llm_command(cancelled=False, expected=session)
         elif elapsed >= self.LLM_CMD_MAX_DURATION:
             logger.info("智能指令会话超时，强制结束")
-            self._finish_llm_command(cancelled=False)
+            self._finish_llm_command(cancelled=False, expected=session)
 
-    def _finish_llm_command(self, cancelled=False):
+    def _finish_llm_command(self, cancelled=False, expected=None):
         """结束智能指令会话：清状态并把音频转写推给后台线程。
 
         可能从检测循环线程（VAD）/ stop() 调用；ASR 部分扔进 daemon 线程。
+        expected：调用方持有的会话快照；与当前会话不一致说明会话已被
+        cancel/restart 更换，放弃本次结束（不得误杀新会话）。
         """
         with self._llm_session_lock:
             session = self._llm_session
+            if session is None or (expected is not None and session is not expected):
+                return
             self._llm_session = None
-        if session is None:
-            return
 
         audio_bytes = bytes(session["buffer"])
         on_text = session["on_text"]
@@ -1011,11 +1047,12 @@ class VoiceCommandService:
             on_text,
             on_status,
             cancelled,
+            session["session_id"],
             name="LlmCmdAsrWorker",
         )
 
-    def _run_llm_asr(self, audio_bytes, on_text, on_status, cancelled):
-        """后台线程：智能指令音频 → SenseVoice 转写 → 回调。"""
+    def _run_llm_asr(self, audio_bytes, on_text, on_status, cancelled, session_id):
+        """后台线程：智能指令音频 → 本地 ASR 转写 → 回调。"""
         text = ""
         min_bytes = int(0.5 * self.SAMPLE_RATE) * 2  # 不足 0.5s 视为没说
         if not cancelled and len(audio_bytes) >= min_bytes:
@@ -1029,6 +1066,9 @@ class VoiceCommandService:
             except Exception:
                 logger.exception("智能指令 ASR 失败")
 
+        with self._llm_session_lock:
+            if session_id != self._llm_session_id:
+                return
         if on_status:
             try:
                 on_status("done" if text else "failed", text)
@@ -1071,7 +1111,7 @@ class VoiceCommandService:
                 # KWS 阈值 0.25 偏低，正常说话中含"结束/出版/出书/今天结"等
                 # 相近音节时会被误触发，导致用户没说完就被截断。两道保险：
                 # (1) 听写开始 1.5s 内一律忽略 — 刚开口不会是结束指令
-                # (2) 异步用 SenseVoice 复核最近 ~3s 音频，确认有"结束板书"才停
+                # (2) 异步用 本地 ASR 复核最近 ~3s 音频，确认有"结束板书"才停
                 elapsed = now - self._dictation_start_time
                 if elapsed < self.MIN_DICTATION_BEFORE_STOP:
                     logger.info(
@@ -1087,6 +1127,13 @@ class VoiceCommandService:
                 )
             else:
                 logger.debug("听写中忽略关键词: %s", keyword)
+            return
+
+        # The old KWS instance remains active during an asynchronous reload.
+        # Its detections must obey the newly selected mode immediately.
+        keywords = MODE_KEYWORDS.get(self._current_mode)
+        if keywords is not None and keyword not in keywords:
+            logger.debug("当前模式 %s 忽略旧关键词: %s", self._current_mode, keyword)
             return
 
         # 冷却期防抖

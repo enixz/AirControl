@@ -27,7 +27,7 @@ for package in ("mediapipe", "sherpa_onnx"):
     datas += collect_data_files(package)
     binaries += collect_dynamic_libs(package)
 
-add_data_if_present(datas, "config.json", ".")
+add_data_if_present(datas, "config.defaults.json", ".")
 add_data_if_present(datas, "gesture_recognizer.task", ".")
 add_data_if_present(datas, os.path.join("models", "hand_landmarker.task"), "models")
 # hand_yolov8n.onnx 不打包：其 ONNX 元数据标为 AGPL-3.0，与仓库 Apache-2.0
@@ -53,8 +53,14 @@ add_data_if_present(
 # 模型不入 git（.gitignore），构建机缺失时打包跳过、运行时退回能量 VAD。
 add_data_if_present(datas, os.path.join("models", "silero_vad.onnx"), "models")
 
-# Optional assets are packaged when available in the build workspace.
-add_data_if_present(datas, os.path.join("models", "sense-voice"), "models/sense-voice")
+# Allow the UI to select an installed handwriting font on the user's machine.
+for filename in ("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt"):
+    path = os.path.join(ROOT, "models", "x-asr", filename)
+    if not os.path.isfile(path):
+        raise RuntimeError("Missing X-ASR model. Run python scripts/fetch_xasr.py before building.")
+    datas.append((path, "models/x-asr"))
+datas += [(os.path.join(ROOT, name), ".") for name in ("LICENSE", "MODEL_PROVENANCE.md")]
+
 add_data_if_present(datas, "ESPCN_x2.pb", ".")
 add_data_if_present(datas, "Real-ESRGAN_x2plus.onnx", ".")
 

@@ -4,7 +4,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?logo=windows&logoColor=white)
-![Release](https://img.shields.io/badge/Release-v1.4.0-6f42c1)
+![Release](https://img.shields.io/badge/Release-v1.5.0-6f42c1)
 ![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)
 ![Stars](https://img.shields.io/github/stars/enixz/AirControl?style=social)
 
@@ -59,7 +59,7 @@ Animated examples of AirControl mouse gestures and tracking behavior, adapted fr
 
 ### 🎤 Voice Assistant
 - **Offline Keyword Spotting**: Sherpa-ONNX directly recognizes command phrases (no wake word needed)
-- **Offline Dictation**: SenseVoice-Small writes speech-to-screen (say "开始板书" in Drawing Mode)
+- **Offline Dictation**: X-ASR writes speech-to-screen (say "开始板书" in Drawing Mode)
 - **Mode-aware**: Different modes auto-activate different command sets, preventing misfires
 - **Spoken Confirmations**: Local Windows SAPI voice feedback (mode switches, results)
 
@@ -108,14 +108,13 @@ pip install -r requirements.txt
 ### 3️⃣ Run the Program
 
 ```bash
-# GUI version (recommended)
 python -m app.main_ui
-
-# Command-line version
-python -m app.main
 ```
 
-> 💡 **Note**: On first run, MediaPipe model files (~16MB) will be downloaded automatically. Please ensure a stable network connection.
+> 💡 **Note**: The MediaPipe model files (`models/hand_landmarker.task` and
+> `gesture_recognizer.task`) are bundled in the repository — no download is
+> needed on first run. (`app/main.py` is a deprecated stub that only prints
+> a warning and exits.)
 
 ---
 
@@ -188,30 +187,30 @@ AirControl integrates a dual-engine voice system:
 - **Cooldown**: 1.0s anti-bounce to prevent double triggers
 
 #### Offline Dictation (ASR)
-- **Engine**: SenseVoice-Small (Alibaba DAMO Academy open-source, loaded via sherpa-onnx)
-- **Scenario**: Drawing mode "speak-to-screen" — say "开始板书" to start recording,
-  say "结束板书" to stop and type the recognized text onto the canvas
-- **Languages**: Chinese / English / Japanese / Korean / Cantonese (auto-detect)
-- **Privacy**: 100% local, no network calls, no API configuration
-- **Features**: ITN punctuation auto-restored
-- **Disk footprint**: ~234 MB (int8 quantized)
+- **Engine**: X-ASR 480 ms int8 for Mandarin and English, including mixed speech.
+- In Drawing mode, say "开始板书" to start live captions and "结束板书" to finalize the text.
+- The Windows release includes the 161.4 MiB model. Recognition runs locally on CPU.
 
-##### Model download
+##### Source checkouts
+
+Run `python scripts/fetch_xasr.py` once to download and verify the model in
+`models/x-asr/`. Keyword spotting can run independently of dictation.
+For Japanese, Korean, or Cantonese, install the legacy SenseVoice weights in a
+custom directory and set `dictation_model_dir` to that path.
+
+##### Silero VAD (optional)
+
+The LLM smart-command slow path (M3) uses Silero VAD for speech endpointing.
+It is a manual download (~629 KB, MIT licence) and is gitignored:
 
 ```bash
-# Download SenseVoice-Small from the sherpa-onnx releases page:
+# Download silero_vad.onnx from the sherpa-onnx releases page:
 # https://github.com/k2-fsa/sherpa-onnx/releases  (tag: asr-models)
-# File: sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
-
-# Extract and move the directory to AirControl/models/sense-voice/
-# Expected layout:
-#   models/sense-voice/
-#     ├── model.int8.onnx
-#     └── tokens.txt
+# Place it at models/silero_vad.onnx
 ```
 
-If the model directory is absent, dictation is silently disabled; KWS keywords keep
-working. The model file is gitignored due to GitHub's 100 MB single-file limit.
+If absent, endpointing silently falls back to an energy-based VAD (the
+pre-M3 behaviour).
 
 #### YOLO Hand Detection Model (Optional)
 
@@ -262,8 +261,7 @@ Available in all modes:
 |---------|--------|
 | `演示模式` `鼠标模式` `板书模式` | Jump to specified mode (no 🤟 gesture needed) |
 | `最小化助手` `显示助手` | Minimize / Restore AirControl floating window |
-| `召唤豆包` | Launch configured voice assistant app |
-| `小助手` | Speak a free-form instruction (cloud LLM intent parsing) |
+| `小助手` | Speak a free-form instruction (MOMA cloud LLM intent parsing) |
 
 > 💡 Click the 🎤 tab on the floating window to open the **full voice command panel**. The current mode's commands are highlighted with "← current". Click 🎤 again to close, or click ✕ in the panel corner, or drag the panel anywhere.
 
@@ -280,7 +278,7 @@ LLM-powered classroom intelligence:
 | **Class summary** (`下课总结`) | KWS keyword, Drawing mode | Accumulated dictation transcript → Markdown summary (key points / takeaways / open questions), exported to `data/notes/` and written to the canvas |
 | **Practice quiz** (`出三道题`) | KWS keyword, Drawing mode | Transcript → 3 practice questions with collapsible answers |
 | **Board-to-notes** | (API, UI wiring pending) | Canvas screenshot → structured Markdown notes (vision model) |
-| **Smart command** (`小助手`) | KWS keyword, any mode | Record one sentence → local SenseVoice transcription → cloud LLM intent parsing → executes whitelisted action (falls back to fixed keywords offline) |
+| **Smart command** (`小助手`) | KWS keyword, any mode | Record one sentence → local X-ASR transcription → cloud LLM intent parsing → executes whitelisted action (falls back to fixed keywords offline) |
 
 When the network degrades (health check fails 3 consecutive times), cloud
 features are **blocked at the trigger** with a spoken hint instead of
@@ -375,7 +373,7 @@ green = online, yellow = degraded.
 | GUI | PyQt6 | Floating window, settings panel, overlays |
 | Mouse Control | Win32 API | SetCursorPos, mouse_event |
 | Voice KWS | Sherpa-ONNX | Offline keyword detection |
-| Voice ASR | SenseVoice-Small (ONNX) | Offline voice dictation |
+| Voice ASR | X-ASR 480 ms int8 (ONNX) | Offline voice dictation |
 | Voice Activity Detection | Silero VAD (ONNX, MIT) | Neural speech endpoint detection for smart commands |
 | Cloud LLM | OpenAI-compatible API (MoMA preset / custom) | Class summary, quiz, intent parsing — optional |
 | Local TTS | Windows SAPI (pywin32) | Offline spoken confirmations |
@@ -397,7 +395,6 @@ Click the ⚙️ settings button on the floating window to adjust:
 | Mouse Sensitivity | Tracking sensitivity in mouse mode | 40% |
 | Pen Width | Stroke width in drawing mode | 15 px |
 | Edge Acceleration | Auto-speed boost near screen edges | Disabled |
-| Voice Assistant | Select voice assistant app | Doubao |
 | Action Mapping | Gesture-to-action mapping | See `config.json` |
 
 ### Advanced Configuration (edit `config.json` directly)
@@ -428,8 +425,8 @@ Click the ⚙️ settings button on the floating window to adjust:
 | `mode_switch_vote_ratio` | 🤟 label frame ratio threshold within hold window; lower if distance causes misreads | 0.6 |
 | `draw_frontality_gate` | Drawing thumb observability gate (palm width / index length). Below this = hand sideways, thumb unreliable, pen state frozen; lower if strokes keep breaking, raise if hover is unresponsive | 0.65 |
 | `draw_record_trace` | Record per-frame landmarks to `draw_trace.jsonl` for `scripts/simulate_draw.py --replay` offline debugging | false |
-| `dictation_enabled` | Enable SenseVoice offline voice dictation (say "开始板书" in Draw mode) | true |
-| `dictation_language` | Dictation language: `auto`/`zh`/`en`/`ja`/`ko`/`yue` | `auto` |
+| `dictation_enabled` | Enable offline voice dictation (say "开始板书" in Draw mode) | true |
+| `dictation_language` | Legacy SenseVoice language: `auto`/`zh`/`en`/`ja`/`ko`/`yue` | `auto` |
 | `floating_window_scale` | Scale factor for the floating control window | 1.5 |
 | `wps_exe_path` | Manual override for WPS path when auto-locate fails | (none) |
 | `debug_overlay` | Show FPS/hand count/handedness debug info on startup | false |
@@ -440,6 +437,10 @@ Invalid config values are caught by schema validation and fall back to defaults 
 
 Settings are automatically saved to `config.json`.
 
+Published defaults live in `config.defaults.json`, which is bundled with releases.
+The runtime `config.json` keeps each user's settings; changes to local cameras,
+resolution, or cloud access do not change defaults for new installations.
+
 ---
 
 ## 📁 Project Structure
@@ -447,7 +448,7 @@ Settings are automatically saved to `config.json`.
 ```
 AirControl/
 ├── app/
-│   ├── main.py                    # CLI entry (OpenCV window)
+│   ├── main.py                    # Deprecated stub (prints warning and exits)
 │   ├── main_ui.py                 # GUI entry (PyQt6 floating window)
 │   ├── orchestrator.py            # Central coordinator (camera → inference → modes → output)
 │   ├── config_manager.py          # Config file read/write + schema validation
@@ -478,6 +479,7 @@ AirControl/
 │   │   ├── gesture_recognizer.py  # Gesture recognition & swipe detection
 │   │   ├── geometric_classifier.py # Geometric gesture classification (fallback)
 │   │   ├── temporal_voter.py      # Temporal voting + FSM (experimental)
+│   │   ├── pinch_fsm.py           # Pinch interaction state machine
 │   │   ├── inference_worker.py    # Async inference worker thread
 │   │   ├── mouse_controller.py    # Mouse control (Win32 API)
 │   │   ├── ppt_controller.py      # PPT/WPS control
@@ -486,14 +488,20 @@ AirControl/
 │   │   ├── frame_recorder.py      # Raw frame recording for debugging
 │   │   ├── truth_ab.py            # A/B testing truth labels
 │   │   ├── truth_event_logger.py  # Truth event logging
-│   │   ├── voice_assistant.py     # Voice assistant service
 │   │   ├── voice_command.py       # Voice command processing (KWS)
-│   │   └── voice_dictation.py     # Voice dictation (SenseVoice-Small)
+│   │   ├── voice_actions.py       # Keyword → action mapping constants
+│   │   ├── voice_dictation.py     # Voice dictation (X-ASR)
+│   │   ├── voice_feedback.py      # Local SAPI speech feedback (TTS)
+│   │   ├── silero_vad.py          # Silero VAD (LLM command endpointing)
+│   │   ├── classroom_ai.py        # Classroom AI layer (cloud features)
+│   │   └── cloud/                 # Cloud client (LLM, health monitor, metering)
 │   └── voice_keywords/            # Voice keyword configs
 ├── models/
+│   ├── hand_landmarker.task       # MediaPipe hand landmark model (bundled)
+│   ├── hand_yolov8n.onnx          # YOLOv8n hand detector (in repo for CI; excluded from release packages)
 │   ├── kws-zh-wenetspeech/        # Voice keyword spotting model
-│   ├── sense-voice/               # SenseVoice-Small ASR model (manual download)
-│   └── silero_vad.onnx            # Silero VAD (MIT, auto-downloaded, optional)
+│   ├── x-asr/                     # X-ASR model (included in release)
+│   └── silero_vad.onnx            # Silero VAD (MIT, manual download, optional)
 ├── scripts/                       # Offline A/B & evaluation tools, selftest
 ├── tests/                         # Unit tests
 ├── config.json                    # User configuration
@@ -501,8 +509,7 @@ AirControl/
 ├── requirements-dev.txt           # Development dependencies (PyInstaller, etc.)
 ├── build.py                       # PyInstaller build script
 ├── AirControl.spec                # PyInstaller config
-├── hand_landmarker.task           # MediaPipe hand model (7.8MB)
-└── gesture_recognizer.task        # Gesture recognition model (8.4MB)
+└── gesture_recognizer.task        # MediaPipe GestureRecognizer model (Heavy/Full, bundled)
 ```
 
 ---

@@ -4,19 +4,20 @@
 把 CI（.github/workflows/ci.yml）里的三道标准检查整合为一条本地命令，支撑
 「改进计划 → 编码 → 自测 → 达标即停 / 未达标再计划再编码再测试」的开发循环：
 
-    python selftest.py              # 编译 + lint + 测试（默认，等价于 CI 核心检查）
-    python selftest.py --cov        # 附带覆盖率（--cov=app --cov-report=term-missing）
-    python selftest.py --lint-fix   # 先 `ruff check --fix` 自动修复再继续
-    python selftest.py --only tests # 仅跑某一阶段：compile / lint / tests
-    python selftest.py --skip lint  # 跳过某一阶段
-    python selftest.py -k mouse     # 其余未知参数透传给 pytest，聚焦单点迭代
-    python selftest.py tests/test_mouse_controller_edge.py -q   # 同上
+    python scripts/selftest.py              # 编译 + lint + 测试（默认）
+    python scripts/selftest.py --cov        # 附带覆盖率
+    python scripts/selftest.py --lint-fix   # 先 `ruff check --fix` 自动修复再继续
+    python scripts/selftest.py --only tests # 仅跑某一阶段：compile / lint / tests
+    python scripts/selftest.py --skip lint  # 跳过某一阶段
+    python scripts/selftest.py -k mouse     # 其余未知参数透传给 pytest
+    python scripts/selftest.py tests/test_mouse_controller_edge.py -q
 
 退出码约定（便于脚本/循环判断）：
     0  —— 全部通过：本轮目标达标，可停止迭代。
     非 0 —— 存在失败：需要继续「再计划 → 再编码 → 再测试」。
 
-三道检查与 CI 严格对齐，因此「本地绿 ⇒ CI 绿」。测试阶段自动设置
+本入口覆盖 CI 的核心源码检查；CI 还会验证双 Python 版本、依赖与打包。
+测试阶段自动设置
 QT_QPA_PLATFORM=offscreen，使 PyQt6 在无显示环境（CI / 后台）下也能运行。
 """
 import argparse
@@ -39,7 +40,7 @@ for _stream in ("stdout", "stderr"):
 
 ROOT = Path(__file__).resolve().parent.parent
 # 检查目标与 CI 保持一致（compileall / ruff 的作用范围），并把本脚本一并纳入自检。
-TARGETS = ["app", "tests", "benchmark_gesture_ab.py", "build.py", "selftest.py"]
+TARGETS = ["app", "scripts", "tests", "experiments", "build.py"]
 STAGES = ("compile", "lint", "tests")
 
 

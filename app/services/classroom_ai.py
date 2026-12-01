@@ -1,7 +1,7 @@
 """课堂智能层（M4）— 板书转录 / 画布截图 → 课堂小结、随堂出题、板书成文
 
 背景：云端 ASR 不可用（见 docs/m0_api_verification.md），板书转录由本地
-SenseVoice 提供；本模块消费转录文本 buffer（累计）或画布截图，调用 zhenze
+ASR 提供；本模块消费转录文本 buffer（累计）或画布截图，调用 zhenze
 LLM 生成教学内容：
 
 - 课堂小结 / 随堂出题 → ``call_smart``（默认 DeepSeek-V3.2）

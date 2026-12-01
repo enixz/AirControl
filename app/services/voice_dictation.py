@@ -1,9 +1,4 @@
-"""
-语音听写服务 — 基于 SenseVoice-Small 的离线 ASR
-
-用途：板书模式说"开始板书"开始录音，说"结束板书"停止并转文字写到画布。
-模型：sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17 (int8)
-"""
+"""Offline dictation with X-ASR and optional legacy SenseVoice weights."""
 
 import logging
 import os
@@ -25,8 +20,50 @@ logger = logging.getLogger(__name__)
 _META_TAG_RE = re.compile(r"<\|[^|]*\|>")
 
 
+XASR_FILES = ("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt")
+
+
+_XASR_SPACES = re.compile(
+    r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])| +(?=[，。！？；：、])|(?<=[，。！？；：、]) +"
+)
+
+
+class XAsrSession:
+    """One utterance. Partial and final workers can submit overlapping audio."""
+
+    def __init__(self, service):
+        self.service = service
+        self.consumed = 0
+        self.stream = None
+        self.finished = False
+
+    def decode(self, samples, rate, start=0, final=False):
+        service = self.service
+        if not service._ensure_loaded():
+            return ""
+        with service._dictate_lock:
+            recognizer = service._recognizer
+            if self.finished or recognizer is None:
+                return ""
+            if self.stream is None:
+                self.stream = recognizer.create_stream()
+            if start > self.consumed:
+                raise ValueError("Missing audio before X-ASR chunk")
+            chunk = samples[self.consumed - start:]
+            if len(chunk):
+                self.stream.accept_waveform(rate, chunk)
+                self.consumed += len(chunk)
+            if final:
+                self.stream.accept_waveform(rate, np.zeros(round(1.2 * rate), dtype=np.float32))
+                self.stream.input_finished()
+                self.finished = True
+            while recognizer.is_ready(self.stream):
+                recognizer.decode_stream(self.stream)
+            return _XASR_SPACES.sub("", recognizer.get_result(self.stream)).strip()
+
+
 class VoiceDictationService:
-    """SenseVoice-Small 离线语音听写。
+    """离线语音听写。
 
     模型懒加载——首次调用 dictate() 时才载入，避免拖慢启动。
     """
@@ -42,11 +79,14 @@ class VoiceDictationService:
         # 同一 recognizer 上的潜在线程不安全
         self._dictate_lock = threading.Lock()
 
-        model_subdir = config.get("dictation_model_dir") or "models/sense-voice"
+        model_subdir = config.get("dictation_model_dir") or "models/x-asr"
         self._model_dir = (
             model_subdir
             if os.path.isabs(model_subdir)
             else resource_path(model_subdir)
+        )
+        self.streaming = os.path.basename(os.path.normpath(self._model_dir)) == "x-asr" or any(
+            os.path.isfile(os.path.join(self._model_dir, name)) for name in XASR_FILES[:3]
         )
         self._language = config.get("dictation_language") or "auto"
         self._use_itn = config.get("dictation_use_itn") is not False
@@ -60,6 +100,8 @@ class VoiceDictationService:
         """检查模型文件是否存在（不触发加载）"""
         if sherpa_onnx is None:
             return False
+        if self.streaming:
+            return all(os.path.isfile(os.path.join(self._model_dir, f)) for f in XASR_FILES)
         model_file = self._resolve_model_file()
         tokens_file = os.path.join(self._model_dir, "tokens.txt")
         return model_file is not None and os.path.isfile(tokens_file)
@@ -76,13 +118,13 @@ class VoiceDictationService:
         if not self._dictate_lock.acquire(
             timeout=max(0.0, deadline - time.monotonic())
         ):
-            logger.error("SenseVoice 解码未能在关闭期限内退出；保留 recognizer")
+            logger.error("ASR 解码未能在关闭期限内退出；保留 recognizer")
             return False
         try:
             if not self._load_lock.acquire(
                 timeout=max(0.0, deadline - time.monotonic())
             ):
-                logger.error("SenseVoice 模型加载未能在关闭期限内退出")
+                logger.error("ASR 模型加载未能在关闭期限内退出")
                 return False
             try:
                 if self._recognizer is not None:
@@ -127,6 +169,8 @@ class VoiceDictationService:
             return ""
 
         try:
+            if self.streaming:
+                return XAsrSession(self).decode(samples, sr, final=True)
             with self._dictate_lock:
                 recognizer = self._recognizer
                 if recognizer is None:
@@ -136,7 +180,7 @@ class VoiceDictationService:
                 recognizer.decode_stream(stream)
                 raw = stream.result.text or ""
         except Exception as e:
-            logger.error("SenseVoice 识别失败: %s", e, exc_info=True)
+            logger.error("ASR 识别失败: %s", e, exc_info=True)
             return ""
 
         return self._strip_meta(raw).strip()
@@ -159,7 +203,7 @@ class VoiceDictationService:
                 self._load_model()
                 return True
             except Exception as e:
-                logger.error("SenseVoice 模型加载失败: %s", e, exc_info=True)
+                logger.error("ASR 模型加载失败: %s", e, exc_info=True)
                 self._load_failed = True
                 return False
 
@@ -172,6 +216,15 @@ class VoiceDictationService:
         return None
 
     def _load_model(self):
+        if self.streaming:
+            if not self.is_available():
+                raise FileNotFoundError(f"Incomplete X-ASR model in {self._model_dir}")
+            encoder, decoder, joiner, tokens = (os.path.join(self._model_dir, f) for f in XASR_FILES)
+            self._recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+                encoder=encoder, decoder=decoder, joiner=joiner, tokens=tokens,
+                num_threads=self._num_threads,
+            )
+            return
         if not os.path.isdir(self._model_dir):
             raise FileNotFoundError(
                 f"SenseVoice 模型目录不存在: {self._model_dir}"
